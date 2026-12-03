@@ -173,6 +173,23 @@ not stop the others, failures are listed at the end, and rerunning skips repos
 that are already clean or pushed. A parent/root repo is not committed or pushed
 while a child submodule is still failing.
 
+### Copying a checkout without ignored files
+
+`git_copy_clean` copies tracked and untracked-but-not-ignored files, so heavy
+directories such as `node_modules` stay behind. Each initialized submodule is
+copied separately using its own `.gitignore`.
+
+```bash
+git_copy_clean ~/git/proj ~/git/proj-clean  # local copy
+git_copy_clean ~/git/proj jk:/srv/proj      # copy over ssh
+git_copy_clean -g ~/git/proj jk:/srv/proj   # include .git history
+```
+
+Remote destinations use `[user@]host:path` or
+`ssh://[user@]host[:port]/path`; the destination directory is created with
+`mkdir -p`. Use `--force` to merge into a non-empty destination. A local path
+containing `:` should be written as `./name:tag` or as an absolute path.
+
 ## Documentation
 
 - [`docs/important/README.md`](docs/important/README.md) — operational documentation index.

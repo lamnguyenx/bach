@@ -9,7 +9,7 @@ This directory contains test scripts for the bach project.
 - `test_packaging.sh`: Isolated installation, activation, migration from the Python block, symlink resolution, staged installs, release archives, and uninstallation.
 
 - `test_cross_platform.sh`: Tests cross-platform compatibility of shell scripts on macOS and Linux
-- `test_git_copy_clean.sh`: Tests `git_copy_clean` (ignored files excluded, submodules, `--with-git`, destination guards)
+- `test_git_copy_clean.sh`: Tests `git_copy_clean` (ignored files excluded, submodules, `--with-git`, local and remote destinations, destination guards; remote transport is stubbed)
 - `test_config.sh`: Tests user configuration loading (shared `config.sh` + per-module `config-<module>.sh`, re-source before each command, `reload_bach`) and `BACH_JCO_MODEL` selection (single, multiple/menu, `-m` override). Runs fully sandboxed under a temporary `XDG_CONFIG_HOME` and a stub `opencode`; never touches the real user config.
 
 ## Running Tests
