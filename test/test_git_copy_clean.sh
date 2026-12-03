@@ -116,5 +116,92 @@ if git_copy_clean "$src" "$src/clean" >/dev/null 2>&1; then
 fi
 pass "refuses destination inside source"
 
+echo "7. Testing remote destinations..."
+real_rsync="$(command -v rsync)"
+[ -n "$real_rsync" ] || fail "rsync not found"
+
+fakebin="$workdir/fakebin"
+mkdir -p "$fakebin"
+cat >"$fakebin/ssh" <<'EOF'
+#!/bin/bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p)
+            shift 2
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+shift
+exec bash -c "$*"
+EOF
+cat >"$fakebin/rsync" <<'EOF'
+#!/bin/bash
+if [ "$1" = "--help" ] || [ "$1" = "--version" ]; then
+    exec "$REAL_RSYNC" "$@"
+fi
+args=("$@")
+last=$((${#args[@]} - 1))
+case "${args[$last]}" in
+    testhost:*) args[$last]="${args[$last]#testhost:}" ;;
+    ssh://testhost:2222*) args[$last]="${args[$last]#ssh://testhost:2222}" ;;
+    ssh://testhost*) args[$last]="${args[$last]#ssh://testhost}" ;;
+esac
+exec "$REAL_RSYNC" "${args[@]}"
+EOF
+chmod +x "$fakebin/ssh" "$fakebin/rsync"
+export REAL_RSYNC="$real_rsync"
+export PATH="$fakebin:$PATH"
+
+remote_root="$workdir/remote"
+mkdir -p "$remote_root"
+
+remote_dst="$remote_root/proj"
+git_copy_clean "$src" "testhost:$remote_dst" >/dev/null 2>&1 || fail "remote copy failed"
+[ -f "$remote_dst/README.md" ] || fail "remote tracked file missing"
+[ ! -e "$remote_dst/ignored_dir" ] || fail "remote ignored directory was copied"
+[ -f "$remote_dst/vendor/sub/sub.txt" ] || fail "remote submodule file missing"
+[ ! -e "$remote_dst/vendor/sub/sub-ignored" ] || fail "remote submodule ignored dir was copied"
+pass "remote scp-style destination"
+
+remote_git="$remote_root/proj-git"
+git_copy_clean -g "$src" "testhost:$remote_git" >/dev/null 2>&1 || fail "remote --with-git failed"
+[ -f "$remote_git/.git/HEAD" ] || fail "remote .git not copied"
+[ -f "$remote_git/vendor/sub/.git" ] || fail "remote submodule .git not copied"
+[ "$(git -C "$remote_git" rev-parse HEAD)" = "$(git -C "$src" rev-parse HEAD)" ] || fail "remote HEAD differs"
+[ -z "$(git -C "$remote_git" status --porcelain)" ] || fail "remote copy has a dirty status"
+pass "remote --with-git"
+
+if git_copy_clean "$src" "testhost:$remote_dst" >/dev/null 2>&1; then
+    fail "remote non-empty destination should be refused"
+fi
+pass "refuses non-empty remote destination"
+
+remote_url="$remote_root/proj-url"
+git_copy_clean "$src" "ssh://testhost$remote_url" >/dev/null 2>&1 || fail "ssh:// copy failed"
+[ -f "$remote_url/README.md" ] || fail "ssh:// tracked file missing"
+[ -f "$remote_url/vendor/sub/sub.txt" ] || fail "ssh:// submodule file missing"
+pass "ssh:// destination"
+
+remote_port="$remote_root/proj-port"
+git_copy_clean "$src" "ssh://testhost:2222$remote_port" >/dev/null 2>&1 || fail "ssh:// port copy failed"
+[ -f "$remote_port/README.md" ] || fail "ssh:// port tracked file missing"
+pass "ssh:// destination with port"
+
+remote_space="$remote_root/proj space"
+git_copy_clean "$src" "testhost:$remote_space" >/dev/null 2>&1 || fail "remote path with spaces failed"
+[ -f "$remote_space/README.md" ] || fail "remote path with spaces missing file"
+pass "quotes remote paths"
+
+if git_copy_clean "$src" "testhost:" >/dev/null 2>&1; then
+    fail "empty remote path should be refused"
+fi
+pass "refuses invalid remote destination"
+
 echo ""
 echo "✅ All git_copy_clean tests passed"

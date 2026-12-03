@@ -1726,6 +1726,11 @@ function git_ls_ignored_directories() {
 
 declare -a GCC_REPOS
 declare -a GCC_RELS
+GCC_REMOTE=0
+GCC_REMOTE_HOST=""
+GCC_REMOTE_PORT=""
+GCC_REMOTE_PATH=""
+GCC_REMOTE_BASE=""
 
 function _git_copy_clean_usage() {
     cat <<'EOF'
@@ -1743,6 +1748,13 @@ OPTIONS:
 EXAMPLES:
   git_copy_clean ~/git/proj ~/git/proj-clean
   git_copy_clean -g ~/git/proj ~/git/proj-02   # ready-to-run second checkout
+  git_copy_clean ~/git/proj jk:/srv/proj       # copy to a remote host
+  git_copy_clean ~/git/proj ssh://jk/srv/proj  # same, using an ssh:// URL
+
+<dst> may be local, [user@]host:path, or
+ssh://[user@]host[:port]/path. Remote destinations need ssh and are created
+with mkdir -p. A local path containing ':' should be written as ./name:tag or
+an absolute path so it is not mistaken for a remote destination.
 
 Copies tracked + untracked-not-ignored files for the superproject and every
 initialized submodule, so each repo's own .gitignore applies. Symlinks and
@@ -1773,6 +1785,139 @@ function _git_copy_clean_collect() {
     done < <(git -C "$repo" ls-files --stage | awk '$1 == "160000" { print $4 }')
 }
 
+function _git_copy_clean_quote() {
+    # Quote a value for a POSIX remote shell
+    local value="$1"
+    value=${value//\'/\'\\\'\'}
+    printf "'%s'" "$value"
+}
+
+function _git_copy_clean_remote_path_expr() {
+    # Build a shell expression for a remote path, expanding a leading ~/
+    local path="$1"
+    case "$path" in
+        "~")
+            printf '~'
+            ;;
+        "~/"*)
+            printf '~/%s' "$(_git_copy_clean_quote "${path#??}")"
+            ;;
+        *)
+            _git_copy_clean_quote "$path"
+            ;;
+    esac
+}
+
+function _git_copy_clean_remote_join() {
+    # Join a remote base path and a path relative to the copy root
+    local path="$1"
+    local rel="$2"
+
+    if [ -z "$rel" ]; then
+        printf '%s' "$path"
+        return 0
+    fi
+
+    case "$path" in
+        /)
+            printf '/%s' "$rel"
+            ;;
+        */)
+            printf '%s%s' "$path" "$rel"
+            ;;
+        *)
+            printf '%s/%s' "$path" "$rel"
+            ;;
+    esac
+}
+
+function _git_copy_clean_parse_dest() {
+    # Parse a destination into GCC_REMOTE_* state.
+    # Returns 0 for local/valid remote, 2 for an invalid remote destination.
+    local dst="$1"
+    local rest
+    local authority
+    local path
+    local host
+    local port
+
+    GCC_REMOTE=0
+    GCC_REMOTE_HOST=""
+    GCC_REMOTE_PORT=""
+    GCC_REMOTE_PATH=""
+    GCC_REMOTE_BASE=""
+
+    case "$dst" in
+        ssh://*)
+            rest="${dst#ssh://}"
+            authority="${rest%%/*}"
+            if [ "$authority" = "$rest" ]; then
+                return 2
+            fi
+            path="/${rest#*/}"
+            if [ -z "$authority" ]; then
+                return 2
+            fi
+
+            port=""
+            case "$authority" in
+                \[*\]:*)
+                    port="${authority##*:}"
+                    authority="${authority%:*}"
+                    ;;
+                \[*\])
+                    ;;
+                *:*)
+                    port="${authority##*:}"
+                    authority="${authority%:*}"
+                    ;;
+            esac
+            if [ -n "$port" ]; then
+                case "$port" in
+                    *[!0-9]*)
+                        return 2
+                        ;;
+                esac
+            fi
+
+            GCC_REMOTE=1
+            GCC_REMOTE_HOST="$authority"
+            GCC_REMOTE_PORT="$port"
+            GCC_REMOTE_PATH="$path"
+            GCC_REMOTE_BASE="${dst%/}"
+            ;;
+        *:*)
+            host="${dst%%:*}"
+            path="${dst#*:}"
+            case "$host" in
+                "" | */*)
+                    return 0
+                    ;;
+            esac
+            if [ -z "$path" ]; then
+                return 2
+            fi
+
+            GCC_REMOTE=1
+            GCC_REMOTE_HOST="$host"
+            GCC_REMOTE_PATH="$path"
+            GCC_REMOTE_BASE="${dst%/}"
+            ;;
+    esac
+
+    return 0
+}
+
+function _git_copy_clean_ssh() {
+    # Run a command on the previously parsed remote host
+    local command="$1"
+    if [ -n "$GCC_REMOTE_PORT" ]; then
+        ssh -p "$GCC_REMOTE_PORT" "$GCC_REMOTE_HOST" "$command"
+    else
+        ssh "$GCC_REMOTE_HOST" "$command"
+    fi
+}
+
 function git_copy_clean() {
     load_bach_config git
     # Copy a checkout without git-ignored files (superproject + submodules)
@@ -1792,6 +1937,12 @@ function git_copy_clean() {
     local repo
     local rel
     local target
+    local target_path
+    local remote
+    local remote_base
+    local remote_path
+    local qpath
+    local size
     local -a rsync_opts
 
     while [ $# -gt 0 ]; do
@@ -1842,6 +1993,18 @@ function git_copy_clean() {
         return 1
     fi
 
+    _git_copy_clean_parse_dest "$dst"
+    case "$?" in
+        0) ;;
+        *)
+            log_error "Invalid remote destination: $dst"
+            return 1
+            ;;
+    esac
+    remote="$GCC_REMOTE"
+    remote_base="$GCC_REMOTE_BASE"
+    remote_path="$GCC_REMOTE_PATH"
+
     if ! command -v rsync >/dev/null 2>&1; then
         log_error "rsync not found"
         return 1
@@ -1856,19 +2019,34 @@ function git_copy_clean() {
         rsync_opts+=(--ignore-missing-args)
     fi
 
-    if [ -e "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ] && [ "$force" -eq 0 ]; then
-        log_error "Destination is not empty: $dst (use --force)"
+    if [ "$remote" -eq 1 ] && ! command -v ssh >/dev/null 2>&1; then
+        log_error "ssh not found (required for remote destinations)"
         return 1
     fi
-    mkdir -p "$dst" || return 1
-    dst="$(cd "$dst" && pwd -P)"
 
-    case "$dst/" in
-        "$src"/*)
-            log_error "Destination is inside the source: $dst"
+    if [ "$remote" -eq 1 ]; then
+        if [ "$force" -eq 0 ]; then
+            qpath="$(_git_copy_clean_remote_path_expr "$remote_path")"
+            if _git_copy_clean_ssh "test -d $qpath && [ -n \"\$(ls -A $qpath 2>/dev/null)\" ]"; then
+                log_error "Destination is not empty: $dst (use --force)"
+                return 1
+            fi
+        fi
+    else
+        if [ -e "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ] && [ "$force" -eq 0 ]; then
+            log_error "Destination is not empty: $dst (use --force)"
             return 1
-            ;;
-    esac
+        fi
+        mkdir -p "$dst" || return 1
+        dst="$(cd "$dst" && pwd -P)"
+
+        case "$dst/" in
+            "$src"/*)
+                log_error "Destination is inside the source: $dst"
+                return 1
+                ;;
+        esac
+    fi
 
     GCC_REPOS=()
     GCC_RELS=()
@@ -1877,8 +2055,19 @@ function git_copy_clean() {
     for i in "${!GCC_REPOS[@]}"; do
         repo="${GCC_REPOS[$i]}"
         rel="${GCC_RELS[$i]}"
-        target="$dst${rel:+/$rel}"
-        mkdir -p "$target" || return 1
+
+        if [ "$remote" -eq 1 ]; then
+            target="$remote_base${rel:+/$rel}"
+            target_path="$(_git_copy_clean_remote_join "$remote_path" "$rel")"
+            qpath="$(_git_copy_clean_remote_path_expr "$target_path")"
+            if ! _git_copy_clean_ssh "mkdir -p $qpath"; then
+                log_error "Failed to create remote directory: $target_path"
+                return 1
+            fi
+        else
+            target="$dst${rel:+/$rel}"
+            mkdir -p "$target" || return 1
+        fi
 
         log_info "Copying files: ${rel:-<root>}"
         (
@@ -1895,7 +2084,13 @@ function git_copy_clean() {
         log_info "Copying .git (history and submodule object stores)..."
         if [ -f "$src/.git" ]; then
             log_warning "Source is a linked worktree; the copy shares its git dir"
-            cp "$src/.git" "$dst/.git" || return 1
+            if [ "$remote" -eq 1 ]; then
+                rsync -a "$src/.git" "$remote_base/.git" || return 1
+            else
+                cp "$src/.git" "$dst/.git" || return 1
+            fi
+        elif [ "$remote" -eq 1 ]; then
+            rsync -a "$src/.git/" "$remote_base/.git/" || return 1
         else
             rsync -a "$src/.git/" "$dst/.git/" || return 1
         fi
@@ -1906,17 +2101,31 @@ function git_copy_clean() {
             fi
             repo="${GCC_REPOS[$i]}"
             rel="${GCC_RELS[$i]}"
-            target="$dst/$rel"
+            if [ "$remote" -eq 1 ]; then
+                target="$remote_base/$rel"
+            else
+                target="$dst/$rel"
+            fi
 
             if [ -f "$repo/.git" ]; then
-                cp "$repo/.git" "$target/.git" || return 1
+                if [ "$remote" -eq 1 ]; then
+                    rsync -a "$repo/.git" "$target/.git" || return 1
+                else
+                    cp "$repo/.git" "$target/.git" || return 1
+                fi
             elif [ -d "$repo/.git" ]; then
                 rsync -a "$repo/.git/" "$target/.git/" || return 1
             fi
         done
     fi
 
-    log_ok "Copied ${#GCC_REPOS[@]} repo(s) to $dst ($(du -sh "$dst" 2>/dev/null | cut -f1))"
+    if [ "$remote" -eq 1 ]; then
+        qpath="$(_git_copy_clean_remote_path_expr "$remote_path")"
+        size="$(_git_copy_clean_ssh "du -sh $qpath 2>/dev/null | cut -f1" 2>/dev/null || true)"
+    else
+        size="$(du -sh "$dst" 2>/dev/null | cut -f1)"
+    fi
+    log_ok "Copied ${#GCC_REPOS[@]} repo(s) to $dst${size:+ ($size)}"
     if [ "$with_git" -eq 0 ]; then
         log_info "No .git copied; re-run with -g for a ready-to-run checkout"
     fi
@@ -1935,6 +2144,8 @@ export -f git_copy_clean git_remember_passwords git_remember_credentials git_tru
 # Export internal helpers (needed by public functions in subshells)
 export -f validate_params validate_git_repo change_directory process_submodules_recursive
 export -f _git_copy_clean_usage _git_copy_clean_collect
+export -f _git_copy_clean_quote _git_copy_clean_remote_path_expr
+export -f _git_copy_clean_remote_join _git_copy_clean_parse_dest _git_copy_clean_ssh
 export -f gl_collect_all_submodules gl_find_submodules_recursive gl_display_by_levels
 export -f just_commit_push
 

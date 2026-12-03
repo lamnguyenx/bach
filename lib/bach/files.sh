@@ -157,6 +157,169 @@ function ln_tree() {
     return 0
 }
 
+function share_dir() {
+    # Make a directory tree writable by a group (default: dev).
+    #
+    # Usage: share_dir [--dry] <dir> [group]
+    #
+    # This runs sudo commands that change ownership and permissions on <dir>
+    # (and possibly its ancestors), so every sudo command is printed BEFORE
+    # anything executes. Use --dry to print that list without running it.
+    #
+    # Steps:
+    #   1. chmod o+x on ancestors the current user cannot traverse
+    #   2. chgrp -R the tree to the group (owners are left untouched)
+    #   3. chmod -R g+rwX (capital X: exec on dirs only, files stay non-exec)
+    #   4. setgid (g+s) on every directory so new files inherit the group
+    #
+    # Idempotent: safe to rerun. New files still depend on the creator's
+    # umask; for umask-independent sharing use default ACLs:
+    #   setfacl -R -m g:<group>:rwX <dir> && find <dir> -type d -exec setfacl -m d:g:<group>:rwx {} +
+
+    local dry=0
+    local positional=()
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+        --dry | -n)
+            dry=1
+            ;;
+        -h | --help)
+            echo "Usage: share_dir [--dry] <dir> [group]"
+            echo "Share a directory tree with a group (default: dev)."
+            echo "Prints every sudo command before running it; --dry only prints."
+            return 0
+            ;;
+        --*)
+            log_error "Unknown option: $arg"
+            log_error "Usage: share_dir [--dry] <dir> [group]"
+            return 1
+            ;;
+        *)
+            positional+=("$arg")
+            ;;
+        esac
+    done
+
+    if [[ ${#positional[@]} -lt 1 || ${#positional[@]} -gt 2 ]]; then
+        log_error "Usage: share_dir [--dry] <dir> [group]"
+        return 1
+    fi
+
+    local dir="${positional[0]}"
+    local group="${positional[1]:-dev}"
+    dir="${dir%/}"
+    [[ -z "$dir" ]] && dir="/"
+
+    # Prefix relative paths with PWD so the ancestor walk starts from root
+    [[ "$dir" != /* ]] && dir="$PWD/$dir"
+
+    if [[ "$dir" == "/" ]]; then
+        log_error "Refusing to share the filesystem root"
+        return 1
+    fi
+
+    # Check the group exists (Linux: getent, macOS: dscl)
+    if [[ "$(uname)" == "Darwin" ]]; then
+        dscl . -read "/Groups/$group" >/dev/null 2>&1 || {
+            log_error "Group does not exist: $group"
+            return 1
+        }
+    else
+        getent group "$group" >/dev/null || {
+            log_error "Group does not exist: $group"
+            return 1
+        }
+    fi
+
+    # Detect ancestors the current user cannot traverse (e.g. a home dir
+    # missing o+x). -x is tested as the invoking user, so already-passable
+    # parents are left alone. Read-only, so --dry sees the same plan.
+    # NOTE: this walk must run BEFORE checking -d "$dir", and components
+    # below an inaccessible ancestor cannot be stat'ed (hence the soft
+    # existence check afterwards).
+    local need_x=()
+    local part path=""
+    local IFS="/"
+    for part in $dir; do
+        [[ -z "$part" ]] && continue
+        path="$path/$part"
+        [[ -d "$path" && ! -x "$path" ]] && need_x+=("$path")
+        [[ -d "$path" ]] || break
+    done
+    unset IFS
+
+    if [[ ! -d "$dir" ]]; then
+        if [[ ${#need_x[@]} -eq 0 ]]; then
+            log_error "Not a directory: $dir"
+            return 1
+        fi
+        # -d failed only because an ancestor blocks traversal; the target
+        # is verified again after traverse is granted, before chgrp runs.
+        log_warning "Cannot stat '$dir' yet (no traverse on ancestors) - proceeding, will verify"
+    fi
+
+    # Build the full sudo command list up front so it can be shown before
+    # anything runs
+    local plan=()
+    for path in "${need_x[@]}"; do
+        plan+=("chmod o+x '$path'")
+    done
+    plan+=("chgrp -R '$group' '$dir'")
+    plan+=("chmod -R g+rwX '$dir'")
+    plan+=("find '$dir' -type d -exec chmod g+s {} +")
+
+    if ((dry)); then
+        log_info "Dry run: no changes will be made. These commands would run with sudo:"
+    else
+        log_warning "About to run ${#plan[@]} command(s) with sudo on: $dir"
+    fi
+    local cmd
+    for cmd in "${plan[@]}"; do
+        echo "    sudo $cmd"
+    done
+
+    # Warn if this shell's umask strips group-write from newly created files
+    if (( $(umask) & 020 )); then
+        log_warning "Current umask ($(umask)) blocks group write; run 'umask 0002' or use setfacl default ACLs"
+    fi
+
+    if ((dry)); then
+        log_ok "Dry run complete: nothing was executed"
+        return 0
+    fi
+
+    for path in "${need_x[@]}"; do
+        sudo chmod o+x "$path" || {
+            log_error "Failed to grant traverse on: $path"
+            return 1
+        }
+        log_warning "Granted traverse (o+x) on: $path"
+    done
+
+    # Re-verify now that traverse is granted; fails here BEFORE chgrp -R
+    # if the target truly does not exist
+    if [[ ! -d "$dir" ]]; then
+        log_error "Not a directory: $dir"
+        return 1
+    fi
+
+    sudo chgrp -R "$group" "$dir" || {
+        log_error "chgrp failed for: $dir"
+        return 1
+    }
+    sudo chmod -R g+rwX "$dir" || {
+        log_error "chmod g+rwX failed for: $dir"
+        return 1
+    }
+    sudo find "$dir" -type d -exec chmod g+s {} + || {
+        log_error "setgid (g+s) failed for: $dir"
+        return 1
+    }
+
+    log_ok "Shared" "$dir" "with group '$group':" "$(ls -ld "$dir")"
+}
+
 function merge_cat() {
     if [[ $# -eq 0 ]]; then
         log_error "Usage: merge_cat file1 file2 ... > output.md"
@@ -183,7 +346,7 @@ function merge_cat() {
 }
 
 # Export public API functions
-export -f get_md5sum_short archive convert_rclonelinks ln_tree merge_cat
+export -f get_md5sum_short archive convert_rclonelinks ln_tree merge_cat share_dir
 
 # Export internal helpers (needed by public functions in subshells)
 export -f convert_single_rclonelink
