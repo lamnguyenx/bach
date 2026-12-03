@@ -8,6 +8,50 @@
 # crashes (e.g. the NUC), but on macOS it also disables the only H.264 decoder
 # (VideoToolbox), so every H.264 video fails to play. It therefore defaults to
 # on for Linux and off for macOS; override with CDP_DISABLE_GPU=0|1.
+#
+# Desktop identity matters too: Chromium picks its native file-dialog backend
+# from XDG_CURRENT_DESKTOP / XDG_SESSION_TYPE / XDG_DATA_DIRS. Agent shells
+# (opencode, tmux, cron) often export XDG_SESSION_TYPE=tty with no desktop
+# identity, and a browser launched from them then has no working upload dialog.
+# _cdp_import_desktop_env() recovers the values from the systemd user session.
+_cdp_import_desktop_env() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+
+    local env_dump
+    env_dump="$(systemctl --user show-environment 2>/dev/null || true)"
+    [[ -n "$env_dump" ]] || return 0
+
+    local name value
+    for name in \
+        XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_DATA_DIRS XDG_CONFIG_DIRS \
+        DESKTOP_SESSION GDMSESSION KDE_FULL_SESSION XDG_SESSION_DESKTOP; do
+        value="$(printf '%s\n' "$env_dump" | sed -n "s/^${name}=//p" | head -n 1)"
+        [[ -n "$value" ]] || continue
+        case "$name" in
+        XDG_SESSION_TYPE)
+            # Replace tty/empty; keep an explicit x11/wayland value.
+            if [[ "${XDG_SESSION_TYPE:-}" != "x11" && "${XDG_SESSION_TYPE:-}" != "wayland" ]]; then
+                printf -v "$name" '%s' "$value"
+                export "$name"
+            fi
+            ;;
+        XDG_DATA_DIRS | XDG_CONFIG_DIRS)
+            # Prefer the desktop session's paths: a partial agent-shell set
+            # (missing /usr/share/plasma) hides the KDE file dialog.
+            printf -v "$name" '%s' "$value"
+            export "$name"
+            ;;
+        *)
+            if [[ -z "${!name:-}" ]]; then
+                printf -v "$name" '%s' "$value"
+                export "$name"
+            fi
+            ;;
+        esac
+    done
+}
+
 _cdp_launch() {
     local linux_bin="$1"
     local mac_app="$2"
@@ -49,6 +93,10 @@ _cdp_launch() {
         return 1
         ;;
     esac
+
+    # Recover the desktop session identity before Chromium picks a file-dialog
+    # backend (no-op on macOS or when the shell already has a graphical session).
+    _cdp_import_desktop_env
 
     # GPU mode: Linux defaults to --disable-gpu (GPU process crashes on the
     # NUC); macOS defaults to GPU on so VideoToolbox can decode H.264.

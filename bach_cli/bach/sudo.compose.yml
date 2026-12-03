@@ -1,0 +1,53 @@
+# Root-container helpers to grant/revoke host sudo for the current user.
+#
+# Used by bach's opt-in sudo module (bach_cli/bach/sudo.sh, enabled with
+# BACH_ENABLE_SUDO=1). The Docker daemon runs as root, so a container can
+# bind-mount the host /etc/sudoers.d and write a drop-in. Intended for
+# disposable development hosts. Linux only.
+#
+# Grants NOPASSWD sudo (no account password is changed).
+
+name: bach-sudo
+
+services:
+  sudo-on:
+    image: alpine:latest
+    user: "0:0"
+    network_mode: "none"
+    environment:
+      - TARGET_USER=${USER:?USER env var must be set}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        U="$$TARGET_USER"
+        case "$$U" in
+          "" | *[!A-Za-z0-9_-]*)
+            echo "invalid username: $$U" >&2
+            exit 1
+            ;;
+        esac
+        f="/host/etc/sudoers.d/90-$$U"
+        printf '%s\n' "$$U ALL=(ALL:ALL) NOPASSWD: ALL" > "$$f"
+        chmod 0440 "$$f"
+        echo "sudo ENABLED for $$U -> /etc/sudoers.d/90-$$U"
+    volumes:
+      - /etc/sudoers.d:/host/etc/sudoers.d
+    restart: "no"
+
+  sudo-off:
+    image: alpine:latest
+    user: "0:0"
+    network_mode: "none"
+    environment:
+      - TARGET_USER=${USER:?USER env var must be set}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        U="$$TARGET_USER"
+        rm -f "/host/etc/sudoers.d/90-$$U"
+        echo "sudo DISABLED for $$U -> removed /etc/sudoers.d/90-$$U"
+    volumes:
+      - /etc/sudoers.d:/host/etc/sudoers.d
+    restart: "no"

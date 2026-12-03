@@ -113,6 +113,18 @@ an executable cannot change its parent shell; evaluate it with
 `eval "$(bach reload)"`. That also selects the current installation after a
 package-manager upgrade changes its path.
 
+### CDP browsers
+
+`vivaldi_cdp`, `vivaldi_snapshot_cdp`, and `chrome_cdp` launch a browser with
+the Chrome DevTools Protocol enabled. On Linux the launcher imports the desktop
+session identity (`XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `XDG_DATA_DIRS`,
+…) from `systemctl --user show-environment` before starting the browser.
+Without that, a launch from an agent/tmux shell (where
+`XDG_SESSION_TYPE=tty`) still renders pages but **native file/upload dialogs
+never appear**. Restart the browser from a shell after `eval "$(bach reload)"`
+to apply a launcher update. See
+[the CDP desktop-environment guide](docs/important/cdp-browser-desktop-environment.md).
+
 ## Configuration
 
 Bach loads optional user configuration from
@@ -176,6 +188,7 @@ while a child submodule is still failing.
 ## Documentation
 
 - [`docs/important/README.md`](docs/important/README.md) — operational documentation index.
+- [`docs/important/cdp-browser-desktop-environment.md`](docs/important/cdp-browser-desktop-environment.md) — why a CDP browser launched from an agent shell loses native file dialogs, the `XDG_*` requirements, and the relaunch checklist.
 - [`docs/important/how-installation-packaging-and-reload-work.md`](docs/important/how-installation-packaging-and-reload-work.md) — installation versus activation, old-path migration, reload troubleshooting, release assets, and removal.
 - [`docs/important/how-config-loading-works.md`](docs/important/how-config-loading-works.md) — user config layout (`config.sh` + `config-<module>.sh`), when files are (re-)sourced, config rules, and `jco` model selection; read before touching config or `jco*`
 - [`docs/important/how-test-test-audio.md`](docs/important/how-test-test-audio.md) — manual end-to-end test of `mic_forward`
