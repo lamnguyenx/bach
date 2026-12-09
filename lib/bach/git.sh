@@ -1730,19 +1730,18 @@ GCC_REMOTE=0
 GCC_REMOTE_HOST=""
 GCC_REMOTE_PORT=""
 GCC_REMOTE_PATH=""
-GCC_REMOTE_BASE=""
 
 function _git_copy_clean_usage() {
     cat <<'EOF'
 git_copy_clean - copy a checkout without its git-ignored files
 
 USAGE:
-  git_copy_clean [-g|--with-git] [--force] <src> <dst>
+  git_copy_clean [-g|--with-git] <src> <dst> [rsync options...]
 
 OPTIONS:
   -g, --with-git   also copy .git and the submodules' .git files/dirs, so
                    <dst> is a working checkout (history + submodule stores)
-  --force          allow copying into a non-empty <dst>
+  --force          accepted for compatibility; merging is the default
   -h, --help       show this help
 
 EXAMPLES:
@@ -1750,15 +1749,22 @@ EXAMPLES:
   git_copy_clean -g ~/git/proj ~/git/proj-02   # ready-to-run second checkout
   git_copy_clean ~/git/proj jk:/srv/proj       # copy to a remote host
   git_copy_clean ~/git/proj ssh://jk/srv/proj  # same, using an ssh:// URL
+  git_copy_clean ~/git/proj jk:/srv/proj --partial --bwlimit=20m
 
 <dst> may be local, [user@]host:path, or
 ssh://[user@]host[:port]/path. Remote destinations need ssh and are created
-with mkdir -p. A local path containing ':' should be written as ./name:tag or
+with mkdir -p in the same SSH session as the transfer. SSH port forwarding
+is disabled for the copy.
+A local path containing ':' should be written as ./name:tag or
 an absolute path so it is not mistaken for a remote destination.
+Existing destinations are merged. Matching paths can be updated, and extra
+files in the destination are kept.
 
 Copies tracked + untracked-not-ignored files for the superproject and every
 initialized submodule, so each repo's own .gitignore applies. Symlinks and
 permissions are preserved; empty directories are not created.
+Overall rsync progress is shown by default (per-file on older rsync versions).
+Options after <dst> go to rsync. Bach supplies the file list and SSH transport.
 Requires rsync >= 3.0 (macOS: brew install rsync).
 EOF
 }
@@ -1769,20 +1775,42 @@ function _git_copy_clean_collect() {
     #       $2 - path relative to the copy root ("" for the superproject)
     local repo="$1"
     local rel="$2"
+    local entry
     local sub
 
     GCC_REPOS+=("$repo")
     GCC_RELS+=("$rel")
 
     # Gitlinks stay in the index even when a submodule is not initialized
-    while IFS= read -r sub; do
-        [ -n "$sub" ] || continue
-        if [ ! -d "$repo/$sub" ] || ! git -C "$repo/$sub" rev-parse --git-dir >/dev/null 2>&1; then
+    while IFS= read -r -d '' entry; do
+        # The final empty record confirms Git finished reading the index.
+        [ -n "$entry" ] || return 0
+        [[ "$entry" == "160000 "* ]] || continue
+        sub="${entry#*$'\t'}"
+        if [ ! -e "$repo/$sub/.git" ] || ! git -C "$repo/$sub" rev-parse --git-dir >/dev/null 2>&1; then
             log_warning "Skipping uninitialized submodule: ${rel:+$rel/}$sub"
             continue
         fi
-        _git_copy_clean_collect "$repo/$sub" "${rel:+$rel/}$sub"
-    done < <(git -C "$repo" ls-files --stage | awk '$1 == "160000" { print $4 }')
+        _git_copy_clean_collect "$repo/$sub" "${rel:+$rel/}$sub" || return 1
+    done < <(git -C "$repo" ls-files -z --stage && printf '\0')
+    return 1
+}
+
+function _git_copy_clean_list_files() (
+    cd "$1" || return 1
+    git ls-files -z --cached --others --exclude-standard || return 1
+    if [ "$2" -eq 1 ] && [ -e .git ]; then
+        # List the Git metadata explicitly so rsync can leave recursion disabled.
+        find .git -print0
+    fi
+)
+
+function _git_copy_clean_prefix_paths() {
+    local prefix="$1"
+    local path
+    while IFS= read -r -d '' path; do
+        printf '%s/%s\0' "$prefix" "$path" || return 1
+    done
 }
 
 function _git_copy_clean_quote() {
@@ -1802,31 +1830,11 @@ function _git_copy_clean_remote_path_expr() {
         "~/"*)
             printf '~/%s' "$(_git_copy_clean_quote "${path#??}")"
             ;;
-        *)
+        /*)
             _git_copy_clean_quote "$path"
             ;;
-    esac
-}
-
-function _git_copy_clean_remote_join() {
-    # Join a remote base path and a path relative to the copy root
-    local path="$1"
-    local rel="$2"
-
-    if [ -z "$rel" ]; then
-        printf '%s' "$path"
-        return 0
-    fi
-
-    case "$path" in
-        /)
-            printf '/%s' "$rel"
-            ;;
-        */)
-            printf '%s%s' "$path" "$rel"
-            ;;
         *)
-            printf '%s/%s' "$path" "$rel"
+            _git_copy_clean_quote "./$path"
             ;;
     esac
 }
@@ -1845,7 +1853,6 @@ function _git_copy_clean_parse_dest() {
     GCC_REMOTE_HOST=""
     GCC_REMOTE_PORT=""
     GCC_REMOTE_PATH=""
-    GCC_REMOTE_BASE=""
 
     case "$dst" in
         ssh://*)
@@ -1865,8 +1872,7 @@ function _git_copy_clean_parse_dest() {
                     port="${authority##*:}"
                     authority="${authority%:*}"
                     ;;
-                \[*\])
-                    ;;
+                \[*\]) ;;
                 *:*)
                     port="${authority##*:}"
                     authority="${authority%:*}"
@@ -1884,7 +1890,6 @@ function _git_copy_clean_parse_dest() {
             GCC_REMOTE_HOST="$authority"
             GCC_REMOTE_PORT="$port"
             GCC_REMOTE_PATH="$path"
-            GCC_REMOTE_BASE="${dst%/}"
             ;;
         *:*)
             host="${dst%%:*}"
@@ -1901,49 +1906,35 @@ function _git_copy_clean_parse_dest() {
             GCC_REMOTE=1
             GCC_REMOTE_HOST="$host"
             GCC_REMOTE_PATH="$path"
-            GCC_REMOTE_BASE="${dst%/}"
             ;;
     esac
 
     return 0
 }
 
-function _git_copy_clean_ssh() {
-    # Run a command on the previously parsed remote host
-    local command="$1"
-    if [ -n "$GCC_REMOTE_PORT" ]; then
-        ssh -p "$GCC_REMOTE_PORT" "$GCC_REMOTE_HOST" "$command"
-    else
-        ssh "$GCC_REMOTE_HOST" "$command"
-    fi
-}
-
-function git_copy_clean() {
+function git_copy_clean() (
     load_bach_config git
     # Copy a checkout without git-ignored files (superproject + submodules)
     #
     # USAGE:
-    #   git_copy_clean [-g|--with-git] [--force] <src> <dst>
+    #   git_copy_clean [-g|--with-git] <src> <dst> [rsync options...]
     #
     # EXAMPLES:
     #   git_copy_clean ~/git/proj ~/git/proj-clean
     #   git_copy_clean -g ~/git/proj ~/git/proj-02
     local with_git=0
-    local force=0
     local src
     local dst
     local rsync_help
+    local progress=--progress
     local i
     local repo
     local rel
     local target
-    local target_path
-    local remote
-    local remote_base
-    local remote_path
-    local qpath
-    local size
-    local -a rsync_opts
+    local remote_command
+    local file_list
+    local size=""
+    local -a rsync_opts=(--from0 --no-recursive)
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1956,7 +1947,6 @@ function git_copy_clean() {
                 shift
                 ;;
             --force)
-                force=1
                 shift
                 ;;
             --)
@@ -1973,7 +1963,7 @@ function git_copy_clean() {
         esac
     done
 
-    if [ $# -ne 2 ]; then
+    if [ $# -lt 2 ]; then
         log_error "Expected <src> and <dst>"
         _git_copy_clean_usage >&2
         return 1
@@ -1981,6 +1971,7 @@ function git_copy_clean() {
 
     src="$1"
     dst="$2"
+    shift 2
 
     if [ ! -d "$src" ]; then
         log_error "Source is not a directory: $src"
@@ -2001,10 +1992,6 @@ function git_copy_clean() {
             return 1
             ;;
     esac
-    remote="$GCC_REMOTE"
-    remote_base="$GCC_REMOTE_BASE"
-    remote_path="$GCC_REMOTE_PATH"
-
     if ! command -v rsync >/dev/null 2>&1; then
         log_error "rsync not found"
         return 1
@@ -2014,29 +2001,25 @@ function git_copy_clean() {
         log_error "rsync >= 3.0 is required (macOS: brew install rsync)"
         return 1
     fi
-    rsync_opts=(-a --from0 --files-from=-)
+    if [[ "$rsync_help" == *--info=FLAGS* ]]; then
+        progress=--info=progress2
+    fi
     if printf '%s\n' "$rsync_help" | grep -q -- '--ignore-missing-args'; then
         rsync_opts+=(--ignore-missing-args)
     fi
 
-    if [ "$remote" -eq 1 ] && ! command -v ssh >/dev/null 2>&1; then
-        log_error "ssh not found (required for remote destinations)"
-        return 1
-    fi
-
-    if [ "$remote" -eq 1 ]; then
-        if [ "$force" -eq 0 ]; then
-            qpath="$(_git_copy_clean_remote_path_expr "$remote_path")"
-            if _git_copy_clean_ssh "test -d $qpath && [ -n \"\$(ls -A $qpath 2>/dev/null)\" ]"; then
-                log_error "Destination is not empty: $dst (use --force)"
-                return 1
-            fi
-        fi
-    else
-        if [ -e "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ] && [ "$force" -eq 0 ]; then
-            log_error "Destination is not empty: $dst (use --force)"
+    if [ "$GCC_REMOTE" -eq 1 ]; then
+        if ! command -v ssh >/dev/null 2>&1; then
+            log_error "ssh not found (required for remote destinations)"
             return 1
         fi
+        rsync_opts+=(-e "ssh -o ClearAllForwardings=yes${GCC_REMOTE_PORT:+ -p $GCC_REMOTE_PORT}")
+        # Create the destination before starting rsync on the same SSH session.
+        remote_command="dest=$(_git_copy_clean_remote_path_expr "$GCC_REMOTE_PATH"); "
+        remote_command+='mkdir -p "$dest" && CDPATH= cd "$dest" && exec rsync'
+        rsync_opts+=(--rsync-path="$remote_command")
+        target="$GCC_REMOTE_HOST:./"
+    else
         mkdir -p "$dst" || return 1
         dst="$(cd "$dst" && pwd -P)"
 
@@ -2046,90 +2029,47 @@ function git_copy_clean() {
                 return 1
                 ;;
         esac
+        target="$dst/"
     fi
 
     GCC_REPOS=()
     GCC_RELS=()
-    _git_copy_clean_collect "$src" ""
+    _git_copy_clean_collect "$src" "" || return 1
+
+    file_list="$(mktemp "${TMPDIR:-/tmp}/bach-git-copy.XXXXXX")" || return 1
+    trap 'rm -f -- "$file_list"' EXIT
+    set -o pipefail
+
+    if [ "$with_git" -eq 1 ] && [ -f "$src/.git" ]; then
+        log_warning "Source is a linked worktree; the copy shares its git dir"
+    fi
 
     for i in "${!GCC_REPOS[@]}"; do
         repo="${GCC_REPOS[$i]}"
         rel="${GCC_RELS[$i]}"
 
-        if [ "$remote" -eq 1 ]; then
-            target="$remote_base${rel:+/$rel}"
-            target_path="$(_git_copy_clean_remote_join "$remote_path" "$rel")"
-            qpath="$(_git_copy_clean_remote_path_expr "$target_path")"
-            if ! _git_copy_clean_ssh "mkdir -p $qpath"; then
-                log_error "Failed to create remote directory: $target_path"
-                return 1
-            fi
+        if [ -n "$rel" ]; then
+            _git_copy_clean_list_files "$repo" "$with_git" |
+                _git_copy_clean_prefix_paths "$rel" || return 1
         else
-            target="$dst${rel:+/$rel}"
-            mkdir -p "$target" || return 1
+            _git_copy_clean_list_files "$repo" "$with_git" || return 1
         fi
+    done >"$file_list" || return 1
 
-        log_info "Copying files: ${rel:-<root>}"
-        (
-            cd "$repo" || exit 1
-            git ls-files -z --cached --others --exclude-standard |
-                rsync "${rsync_opts[@]}" ./ "$target/"
-        ) || {
-            log_error "Failed to copy: $repo"
-            return 1
-        }
-    done
-
-    if [ "$with_git" -eq 1 ]; then
-        log_info "Copying .git (history and submodule object stores)..."
-        if [ -f "$src/.git" ]; then
-            log_warning "Source is a linked worktree; the copy shares its git dir"
-            if [ "$remote" -eq 1 ]; then
-                rsync -a "$src/.git" "$remote_base/.git" || return 1
-            else
-                cp "$src/.git" "$dst/.git" || return 1
-            fi
-        elif [ "$remote" -eq 1 ]; then
-            rsync -a "$src/.git/" "$remote_base/.git/" || return 1
-        else
-            rsync -a "$src/.git/" "$dst/.git/" || return 1
-        fi
-
-        for i in "${!GCC_REPOS[@]}"; do
-            if [ "$i" -eq 0 ]; then
-                continue
-            fi
-            repo="${GCC_REPOS[$i]}"
-            rel="${GCC_RELS[$i]}"
-            if [ "$remote" -eq 1 ]; then
-                target="$remote_base/$rel"
-            else
-                target="$dst/$rel"
-            fi
-
-            if [ -f "$repo/.git" ]; then
-                if [ "$remote" -eq 1 ]; then
-                    rsync -a "$repo/.git" "$target/.git" || return 1
-                else
-                    cp "$repo/.git" "$target/.git" || return 1
-                fi
-            elif [ -d "$repo/.git" ]; then
-                rsync -a "$repo/.git/" "$target/.git/" || return 1
-            fi
-        done
+    log_info "Copying ${#GCC_REPOS[@]} repo(s) to $dst"
+    if ! rsync -a "$progress" "$@" "${rsync_opts[@]}" --files-from="$file_list" -- "$src/" "$target"; then
+        log_error "Failed to copy: $src"
+        return 1
     fi
 
-    if [ "$remote" -eq 1 ]; then
-        qpath="$(_git_copy_clean_remote_path_expr "$remote_path")"
-        size="$(_git_copy_clean_ssh "du -sh $qpath 2>/dev/null | cut -f1" 2>/dev/null || true)"
-    else
+    if [ "$GCC_REMOTE" -eq 0 ]; then
         size="$(du -sh "$dst" 2>/dev/null | cut -f1)"
     fi
     log_ok "Copied ${#GCC_REPOS[@]} repo(s) to $dst${size:+ ($size)}"
     if [ "$with_git" -eq 0 ]; then
         log_info "No .git copied; re-run with -g for a ready-to-run checkout"
     fi
-}
+)
 
 # Export public API functions
 export -f gl gl_quick_jump gl_search gl_interactive
@@ -2144,8 +2084,9 @@ export -f git_copy_clean git_remember_passwords git_remember_credentials git_tru
 # Export internal helpers (needed by public functions in subshells)
 export -f validate_params validate_git_repo change_directory process_submodules_recursive
 export -f _git_copy_clean_usage _git_copy_clean_collect
+export -f _git_copy_clean_list_files _git_copy_clean_prefix_paths
 export -f _git_copy_clean_quote _git_copy_clean_remote_path_expr
-export -f _git_copy_clean_remote_join _git_copy_clean_parse_dest _git_copy_clean_ssh
+export -f _git_copy_clean_parse_dest
 export -f gl_collect_all_submodules gl_find_submodules_recursive gl_display_by_levels
 export -f just_commit_push
 

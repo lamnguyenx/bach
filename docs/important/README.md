@@ -15,3 +15,8 @@ Dated trials, errors, verification, and lessons live under
 [2026-11-10 packaging work](../plans/2026/11/10/2026-11-10-shell-packaging-and-release-migration.md),
 [reload fixes](../plans/2026/11/10/2026-11-10-reliable-bash-reload.md), and the
 [2026-11-13 CDP desktop environment fix](../plans/2026/11/13/2026-11-13-cdp-desktop-environment.md).
+The [2026-12-03 git_copy_clean remote-copy
+rewrite](../plans/2026/12/03/2026-12-03-git-copy-clean-single-ssh-session.md)
+records why remote copies now use a single SSH session with forwarding
+disabled, why destinations merge by default, and the rsync file-list/
+`--rsync-path` design behind it.

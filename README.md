@@ -189,18 +189,34 @@ while a child submodule is still failing.
 
 `git_copy_clean` copies tracked and untracked-but-not-ignored files, so heavy
 directories such as `node_modules` stay behind. Each initialized submodule is
-copied separately using its own `.gitignore`.
+filtered using its own `.gitignore`.
 
 ```bash
 git_copy_clean ~/git/proj ~/git/proj-clean  # local copy
 git_copy_clean ~/git/proj jk:/srv/proj      # copy over ssh
-git_copy_clean -g ~/git/proj jk:/srv/proj   # include .git history
+git_copy_clean -g ~/git/proj jk:/srv/proj    # include .git history
+git_copy_clean ~/git/proj jk:/srv/proj --partial --bwlimit=20m
 ```
 
+Overall transfer progress is shown by default. Append rsync options after
+the destination. Use `--info=progress0` to hide progress on rsync 3.1 or newer.
+To exclude a directory and all its entries from the file list, use a pattern
+such as `--exclude='path/***'`.
+
 Remote destinations use `[user@]host:path` or
-`ssh://[user@]host[:port]/path`; the destination directory is created with
-`mkdir -p`. Use `--force` to merge into a non-empty destination. A local path
-containing `:` should be written as `./name:tag` or as an absolute path.
+`ssh://[user@]host[:port]/path`. One SSH session creates the destination and
+transfers the entire checkout, including its initialized submodules and any
+Git history requested with `-g`.
+Bach disables SSH port forwarding for the copy, so you can use an SSH alias
+that also defines forwards. Copying into an existing directory updates
+matching paths and keeps destination-only files. `--force` is still accepted
+for compatibility. Write a local path containing `:` as `./name:tag` or as an
+absolute path.
+
+If the destination in `Destination is inside the source` includes `host:`
+under the source directory, update Bach and run `eval "$(bach reload)"` in
+the shell running the copy. Older versions loaded in that shell can interpret
+the SSH destination as a local path.
 
 ## Documentation
 
